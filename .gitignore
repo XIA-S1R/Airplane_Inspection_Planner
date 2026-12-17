@@ -1,0 +1,20 @@
+build/
+install/
+log/
+build_isolated/
+devel/
+devel_isolated/
+devel_isolated/
+
+# Binary data (see README: data preparation is kept out of git)
+data/esdf/*.bin
+data/meshes/*.stl
+*.bin
+*.npz
+*.pcd
+*.stl
+tools/ac/
+
+# Python
+__pycache__/
+*.pyc

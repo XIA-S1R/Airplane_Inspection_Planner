@@ -1,0 +1,1628 @@
+#include <ament_index_cpp/get_package_share_directory.hpp>
+
+#include <cmath>
+#include <queue>
+
+#include "aerial_inspection_planner/cpp_planner.hpp"
+#include "aerial_inspection_planner/mesh_utils.hpp"
+
+
+InspectionPlanner::InspectionPlanner()
+: Node("cpp_planner")
+{
+	mesh_publisher_ = this->create_publisher<visualization_msgs::msg::Marker>("visualization_mesh", 10);
+	all_vps_publisher_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("all_vps", 10);
+	vps_redundancy_publisher_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("all_vps_redundancy", 10);
+	mesh_colored_as_views_ = this->create_publisher<visualization_msgs::msg::Marker>("visualization_mesh_colored_as_views", 10);
+	vps_after_trim_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("visualize_vps_after_trimmed", 10);
+	mesh_colored_as_views_after_trim_ = this->create_publisher<visualization_msgs::msg::Marker>("visualization_mesh_colored_as_views_after_trimmed", 10);
+	final_path_publisher_ = this->create_publisher<nav_msgs::msg::Path>("inspection_path", 10);
+	
+	this->declare_parameter("visualize_mesh", true);
+	this->declare_parameter("distance_from_surface", 4.0);
+	this->declare_parameter("min_height", 0.3);
+	this->declare_parameter("max_height", 999999.0);
+	this->declare_parameter("min_view_redundancy", 2);
+	this->declare_parameter("max_incidence_angle", 50.0);
+	this->declare_parameter("max_view_distance", 10.0);
+	this->declare_parameter("camera_half_fov", 55.0);
+	this->declare_parameter("planner_type", "greedy");
+	this->declare_parameter("min_distance", 1.5);
+	this->declare_parameter("tsp_method", "greedy");
+	this->declare_parameter("tsp_solver_allowed_time", 5.0);
+	this->declare_parameter("mesh_name", "cargo_decimate");
+	this->declare_parameter("esdf_name", "a320_esdf.bin");
+	this->declare_parameter("voxel_coverage", true);
+	this->declare_parameter("rviz_scale", 1.0);
+	this->declare_parameter("export_to_yaml", false);
+	get_parameter("visualize_mesh", visualize_mesh_);
+	get_parameter("distance_from_surface", distance_from_surface_);
+	get_parameter("min_height", min_height_);
+	get_parameter("max_height", max_height_);
+	get_parameter("min_view_redundancy", min_view_redundancy_);
+	get_parameter("max_incidence_angle", max_incidence_angle_);
+	get_parameter("max_view_distance", max_view_distance_);
+	get_parameter("camera_half_fov", camera_half_fov_);
+	get_parameter("planner_type", planner_type_);
+	get_parameter("min_distance", min_distance_);
+	get_parameter("tsp_method", tsp_method_);
+	get_parameter("tsp_solver_allowed_time", tsp_solver_allowed_time_);
+	get_parameter("mesh_name", mesh_name_);
+	get_parameter("esdf_name", esdf_name_);
+	get_parameter("voxel_coverage", voxel_coverage_);
+	get_parameter("rviz_scale", rviz_scale_);
+	get_parameter("export_to_yaml", export_to_yaml_);
+}
+
+visualization_msgs::msg::Marker InspectionPlanner::create_voxel_visualization_msg(bool color_as_redundancy)
+{
+	visualization_msgs::msg::Marker marker;
+	marker.header.frame_id = "map";
+	marker.header.stamp = this->now();
+	marker.ns = "cpp_planner";
+	marker.id = 0;
+	marker.type = visualization_msgs::msg::Marker::CUBE_LIST;
+	marker.action = visualization_msgs::msg::Marker::ADD;
+	marker.pose.orientation.w = 1.0;
+	const float s = static_cast<float>(esdf_.pitch());
+	marker.scale.x = s;
+	marker.scale.y = s;
+	marker.scale.z = s;
+
+	int max_count = 1;
+	if (color_as_redundancy)
+	{
+		for (int i = 0; i < target_count_; ++i)
+		{
+			max_count = std::max(max_count, static_cast<int>(mesh_to_vp_map[i].size()));
+		}
+	}
+
+	marker.points.reserve(target_count_);
+	marker.colors.reserve(target_count_);
+	for (int i = 0; i < target_count_; ++i)
+	{
+		const Eigen::Vector3f &p = voxel_surface_.position(i);
+		geometry_msgs::msg::Point pt;
+		pt.x = p.x();
+		pt.y = p.y();
+		pt.z = p.z();
+		marker.points.push_back(pt);
+
+		std_msgs::msg::ColorRGBA c;
+		c.a = 1.0f;
+		if (!color_as_redundancy)
+		{
+			c.r = 0.8f;
+			c.g = 0.8f;
+			c.b = 0.8f;
+		}
+		else
+		{
+			const int n = static_cast<int>(mesh_to_vp_map[i].size());
+			if (n == 0)
+			{
+				c.r = 0.f;  // 未被任何视点看到：绿色，与原项目约定一致
+				c.g = 1.f;
+				c.b = 0.f;
+			}
+			else
+			{
+				const float t = static_cast<float>(std::min(n, max_count)) / static_cast<float>(max_count);
+				c.r = t;            // 蓝 → 红：被看到的次数由少到多
+				c.g = 0.f;
+				c.b = 1.f - t;
+			}
+		}
+		marker.colors.push_back(c);
+	}
+	return marker;
+}
+
+visualization_msgs::msg::Marker InspectionPlanner::create_mesh_visualization_msg(bool color_as_redundancy = false)
+{
+	if (voxel_mode_)
+	{
+		return this->create_voxel_visualization_msg(color_as_redundancy);
+	}
+	visualization_msgs::msg::Marker marker;
+	std_msgs::msg::ColorRGBA triangle_color;
+	std_msgs::msg::ColorRGBA triangle_color2;
+	std_msgs::msg::ColorRGBA triangle_color3;
+	marker.header.frame_id = "map";
+	marker.header.stamp = this->now();
+	marker.ns = "cpp_planner";
+	marker.id = 0;
+	marker.type = visualization_msgs::msg::Marker::TRIANGLE_LIST;
+	marker.action = visualization_msgs::msg::Marker::ADD;
+	marker.pose.position.x = 0;
+	marker.pose.position.y = 0;
+	marker.pose.position.z = 0;
+	marker.pose.orientation.x = 0.0;
+	marker.pose.orientation.y = 0.0;
+	marker.pose.orientation.z = 0.0;
+	marker.pose.orientation.w = 1.0;
+	marker.scale.x = 1;
+	marker.scale.y = 1;
+	marker.scale.z = 1;
+	triangle_color.a = 1.0;
+	triangle_color.r = 0.0;
+	triangle_color.g = 1.0;
+	triangle_color.b = 0.0;	
+	triangle_color2.a = 1.0;
+	triangle_color2.r = 0.8;
+	triangle_color2.g = 1.0;
+	triangle_color2.b = 0.0;	
+	triangle_color3.a = 1.0;
+	triangle_color3.r = 0.0;
+	triangle_color3.g = 0.5;
+	triangle_color3.b = 0.5;
+	double max_view_color = 1;
+	double min_view_color = 9999999;
+	if (color_as_redundancy)
+	{
+		for (size_t j = 0; j < mesh->size(); ++j)
+		{
+			int vp_count = mesh_to_vp_map[j].size();
+			if (vp_count > max_view_color)
+			{
+				max_view_color = vp_count;
+			}
+			if (vp_count < min_view_color)
+			{
+				min_view_color = vp_count;
+			}
+		}
+	}
+
+	geometry_msgs::msg::Point pt;
+	for (size_t j = 0; j < mesh->size(); ++j)
+	{
+		if (color_as_redundancy)
+		{
+			int vp_count = mesh_to_vp_map[j].size();
+			if (vp_count == 0)
+            {
+                triangle_color.r = 0;
+                triangle_color.g = 1;
+                triangle_color.b = 0;
+            }
+            else
+            {
+                double view_mixer = std::min(vp_count, (int) max_view_color)/max_view_color;
+                triangle_color.r = view_mixer;
+                triangle_color.g = 0;
+                triangle_color.b = 1 - view_mixer;
+            }
+			triangle_color2 = triangle_color;
+			triangle_color3 = triangle_color;
+		}
+		const mesh_utils::Triangle& triangle = (*mesh)[j];
+		pt.x = triangle.vertices[0].x();
+		pt.y = triangle.vertices[0].y();
+		pt.z = triangle.vertices[0].z();
+		marker.points.push_back(pt);
+		marker.colors.push_back(triangle_color);
+
+		pt.x = triangle.vertices[1].x();
+		pt.y = triangle.vertices[1].y();
+		pt.z = triangle.vertices[1].z();
+		marker.points.push_back(pt);
+		marker.colors.push_back(triangle_color2);
+
+		pt.x = triangle.vertices[2].x();
+		pt.y = triangle.vertices[2].y();
+		pt.z = triangle.vertices[2].z();
+		marker.points.push_back(pt);
+		marker.colors.push_back(triangle_color3);
+	}
+	return marker;
+}
+
+nav_msgs::msg::Path InspectionPlanner::create_path_msg()
+{
+	nav_msgs::msg::Path path;
+	path.header.frame_id = "map";
+	path.header.stamp = this->now();
+	path.poses.reserve(final_path.size());
+
+	for (size_t j = 0; j < final_path.size(); ++j)
+	{
+		const int idx = final_path[j];
+		geometry_msgs::msg::PoseStamped ps;
+		ps.header = path.header;
+		ps.pose.position.x = vp_positions[idx].x();
+		ps.pose.position.y = vp_positions[idx].y();
+		ps.pose.position.z = vp_positions[idx].z();
+
+		// 相机轴（指向目标体素）作为位姿的 X 轴，roll 由最小旋转确定
+		Eigen::Quaternionf q;
+		q.setFromTwoVectors(Eigen::Vector3f::UnitX(), vp_orientation_vec[idx].normalized());
+		ps.pose.orientation.x = q.x();
+		ps.pose.orientation.y = q.y();
+		ps.pose.orientation.z = q.z();
+		ps.pose.orientation.w = q.w();
+		path.poses.push_back(ps);
+	}
+	return path;
+}
+
+visualization_msgs::msg::MarkerArray InspectionPlanner::create_vps_visualization_msg(bool color_as_redundancy = false)
+{
+	visualization_msgs::msg::MarkerArray marker_array;
+	visualization_msgs::msg::Marker marker;
+	marker.header.frame_id = "map";
+	marker.header.stamp = this->now();
+	marker.ns = "cpp_planner";
+	
+	marker.type = visualization_msgs::msg::Marker::ARROW;
+	marker.action = visualization_msgs::msg::Marker::ADD;
+	if (color_as_redundancy)
+	{
+		marker.scale.x = 1.5 * rviz_scale_;
+		marker.scale.y = .3 * rviz_scale_;
+		marker.scale.z = .3 * rviz_scale_;
+	}
+	else
+	{
+		marker.scale.x = 1 * rviz_scale_;
+		marker.scale.y = .1 * rviz_scale_;
+		marker.scale.z = .1 * rviz_scale_;
+	}
+	
+	marker.color.a = 1.0;
+	marker.color.r = 1.0;
+	marker.color.g = 0.0;
+	marker.color.b = 0.0;	
+	double max_view_color = 1;
+	double min_view_color = 9999999;
+	if (color_as_redundancy)
+	{
+		for (auto i = 0u; i < vp_positions.size(); i++)
+		{
+			if (!vp_keep[i]) 
+			{
+				continue;
+			}
+			int vp_count = vp_to_mesh_map[i].size();
+			if (vp_count > max_view_color)
+			{
+				max_view_color = vp_count;
+			}
+			if (vp_count < min_view_color)
+			{
+				min_view_color = vp_count;
+			}
+		}
+	}
+
+	Eigen::Quaternionf orientation;
+	size_t kept_count = 0;
+	for (size_t i = 0; i < vp_keep.size(); ++i)
+	{
+		if (vp_keep[i]) kept_count++;
+	}
+	const size_t viz_cap = 8000;
+	const size_t viz_stride = (kept_count > viz_cap) ? (kept_count + viz_cap - 1) / viz_cap : 1;
+	for (auto i = 0u; i < vp_positions.size(); i++) 
+	{
+		if (!vp_keep[i])
+		{
+			continue;
+		}
+		if ((i % viz_stride) != 0)
+		{
+			continue;  // 候选视点只抽稀展示，选中的视点全量展示
+		}
+		marker.id = i;
+		marker.pose.position.x = vp_positions[i].x();
+		marker.pose.position.y = vp_positions[i].y();
+		marker.pose.position.z = vp_positions[i].z();
+		orientation = mesh_utils::vector_to_quaternion(vp_orientation_vec[i]);
+		marker.pose.orientation.x = orientation.x();
+		marker.pose.orientation.y = orientation.y();
+		marker.pose.orientation.z = orientation.z();
+		marker.pose.orientation.w = orientation.w();
+		if (color_as_redundancy)
+		{
+			int vp_count = vp_to_mesh_map[i].size();
+			double view_mixer = std::min(vp_count, (int) max_view_color)/max_view_color;
+			marker.color.r = view_mixer;
+			marker.color.g = 0.0;
+			marker.color.b = 1 - view_mixer;
+		}
+		marker_array.markers.push_back(marker);
+	}
+	return marker_array;
+}
+
+void InspectionPlanner::determine_visibility(bool save_mesh_to_vp_map = true)
+{
+    RCLCPP_INFO(this->get_logger(), "Calculating visibility for vps");
+    auto start_time = this->now();
+    // Resize the vectors before filling for faster execution
+    mesh_to_vp_map.resize(mesh->size());
+    vp_to_mesh_map.resize(vp_positions.size());
+
+    // Determine visibility
+    for (size_t i = 0; i < vp_positions.size(); ++i) // Viewpoints
+    {
+        const auto& vp_pose = vp_positions[i];
+        const auto& vp_orient = vp_orientation_vec[i];
+        // bool no_meshes_visible = true;
+        // TODO Or already computed below? Just need to evaluate? Just look at all visible meshes and make sure they don't occlude each other?
+        // actually still more complex. Need to look at all triangles, not just those passing the test
+        // TODO triangles can be viewed even if the ray from vp to mesh passes through other meshes 
+        for (size_t j = 0; j < mesh->size(); ++j) // Mesh triangles
+        {
+            const mesh_utils::Triangle& triangle = (*mesh)[j];
+            bool all_corners_visible = true;
+            for (size_t k = 0; k < triangle.vertices.size(); ++k) // Check all three corners
+            {
+                Eigen::Vector3f ray_direction(triangle.vertices[k] - vp_pose);
+                ray_direction.normalize();
+                if (!mesh_utils::ray_views_point(vp_pose, vp_orient, ray_direction, mesh_surface_normals[j],
+                                    triangle.vertices[k], max_incidence_angle_, max_view_distance_,
+                                    camera_half_fov_))
+                {
+                    all_corners_visible = false;
+                    break;
+                }
+            }
+            if (all_corners_visible) // Check if the segment from the viewpoint to the vertex intersects any other triangle
+            {
+                for (size_t k = 0; k < triangle.vertices.size(); ++k) // Check all three corners
+                {
+                    // ESDF 首命中：不再遍历全部三角面
+                    if (is_occluded(vp_pose, triangle.vertices[k], static_cast<int>(j)))
+                    {
+                        all_corners_visible = false;
+                        break;
+                    }
+                }
+            }
+            if (all_corners_visible)
+            {
+                // no_meshes_visible = false;
+                if (save_mesh_to_vp_map)
+                {
+                    mesh_to_vp_map[j].push_back(i);
+                }
+                vp_to_mesh_map[i].push_back(j);
+            }
+        } 
+    }
+    RCLCPP_INFO_STREAM(this->get_logger(), "Time to calc visibility: " << this->now().seconds() - start_time.seconds()); 
+}
+
+
+bool InspectionPlanner::create_vps_for_all_triangles()
+{
+	RCLCPP_INFO(this->get_logger(), "**Creating all vps**");
+	int in_collision_count = 0;
+    int inside_mesh_count = 0;
+    int occlusions_count = 0;
+	for (std::vector<mesh_utils::Triangle>::iterator it = mesh->begin(); it != mesh->end(); it++)
+	{
+		int polygon_size = it->vertices.size();
+		// RCLCPP_INFO_STREAM_ONCE(this->get_logger(), "Size is " << polygon_size);
+
+		// Check that all polygons are triangles
+		if (polygon_size != 3)
+		{
+			RCLCPP_ERROR(this->get_logger(), "Encountered polygon not of size 3");
+			return false;
+		}
+		const Eigen::Vector3f v0(it->vertices[0].x(), it->vertices[0].y(), it->vertices[0].z());
+		const Eigen::Vector3f v1(it->vertices[1].x(), it->vertices[1].y(), it->vertices[1].z());
+		const Eigen::Vector3f v2(it->vertices[2].x(), it->vertices[2].y(), it->vertices[2].z()); 
+
+		Eigen::Vector3f surface_normal = mesh_utils::calculate_surface_normal(v0, v1, v2);
+		mesh_surface_normals.push_back(surface_normal);
+		Eigen::Vector3f centroid = mesh_utils::calculate_centroid(v0, v1, v2);
+        Eigen::Vector3f new_vp;
+        for (int i = 0; i<2; i++)
+        {
+            surface_normal = (1-2*i)*surface_normal;
+            // Find viewpoint out from mesh, set the viewing angle as opposite of the normal.
+            new_vp = centroid + surface_normal*distance_from_surface_;
+
+            // Check for collisions
+            // TODO adjust vp if in collision. 
+            if (is_collision(new_vp))
+            {
+                in_collision_count++;
+                continue;
+            }
+
+            ///////////////// check for occlusions
+            // TODO adjust vp if occluded
+            const int cur_face = static_cast<int>(std::distance(mesh->begin(), it));
+            bool all_corners_visible = true;
+            for (size_t k = 0; k < it->vertices.size(); ++k) // Check all three corners
+            {
+                // ESDF 首命中：从视点射向该角点，途中进入实体即判遮挡。
+                // 不再遍历全部三角面，因此不存在"共边邻居判成遮挡"的假阳性。
+                if (is_occluded(new_vp, it->vertices[k], cur_face))
+                {
+                    all_corners_visible = false;
+                    break;
+                }
+            }
+            if (!all_corners_visible)
+            {
+                occlusions_count++;
+                continue;
+            }
+
+            ////////////////////// check for inside mesh
+            // ESDF 已在 is_collision() 中统一处理"内部 + 太近"；仅在 ESDF 缺失时保留旧的奇偶兜底
+            if (esdf_.empty() && mesh_utils::is_point_inside_mesh(new_vp, surface_normal, *mesh))
+            {
+                inside_mesh_count++;
+                continue;
+            }
+
+            vp_positions.push_back(new_vp);
+            vp_orientation_vec.push_back(-surface_normal); // pointing to surface normal, so negative
+        }
+
+	}
+	vp_keep.resize(vp_positions.size(), true);
+	if (in_collision_count > 0)
+	{
+		RCLCPP_WARN_STREAM(this->get_logger(), "Didn't create " 
+			<< in_collision_count << " vps because of collisions");
+	}
+    if (occlusions_count > 0)
+	{
+		RCLCPP_WARN_STREAM(this->get_logger(), "Didn't create " 
+			<< occlusions_count << " vps because of occlusions");
+	}
+    if (inside_mesh_count > 0)
+	{
+		RCLCPP_WARN_STREAM(this->get_logger(), "Didn't create " 
+			<< inside_mesh_count << " vps because inside mesh");
+	}
+	return true;
+}
+
+bool InspectionPlanner::mesh_to_iterative_vps()
+{
+	RCLCPP_INFO(this->get_logger(), "Running Iterative VP creation");
+	auto start_time = this->now();
+	if (!mesh)
+	{
+		RCLCPP_ERROR(this->get_logger(), "Called VP sampling, but there is no mesh");
+		return false;
+	}
+
+	// Create viewpoint for all triangles
+	if (!create_vps_for_all_triangles())
+	{
+		return false;
+	}
+	
+	if (this->visualize_mesh_)
+	{
+		visualization_msgs::msg::MarkerArray marker_array = this->create_vps_visualization_msg();
+		// RCLCPP_INFO(this->get_logger(), "Publishing the vps!");
+		all_vps_publisher_->publish(marker_array);
+	}
+
+	// Calculate visibility and view redundancy for each surface.
+	determine_visibility();
+
+    // check how many meshes can't be seen
+    int mesh_not_seen_count = 0;
+    for (size_t j = 0; j < mesh->size(); ++j)
+	{
+        int vp_count = mesh_to_vp_map[j].size();
+        if (vp_count == 0)
+        {
+            mesh_not_seen_count++;
+        }
+    }
+    RCLCPP_WARN(this->get_logger(), "%d Meshes not seen by view points before reduction", mesh_not_seen_count);
+
+	// Visualize with redundancy as color. 
+	if (this->visualize_mesh_)
+	{
+		visualization_msgs::msg::Marker marker = this->create_mesh_visualization_msg(true);
+		// RCLCPP_INFO(this->get_logger(), "Publishing the mesh visualization with redundancy color!");
+		mesh_colored_as_views_->publish(marker);
+		visualization_msgs::msg::MarkerArray marker_array = this->create_vps_visualization_msg(true);
+		// RCLCPP_INFO(this->get_logger(), "Publishing the vps with color based on number mesh seen!");
+		vps_redundancy_publisher_->publish(marker_array);
+	}
+
+	// Iterate over list and remove as many as possible
+	RCLCPP_INFO(this->get_logger(), "Removing Unnecessary Viewpoints");
+	size_t vp_index = 0;
+	int count_removed = 0;
+	int count_vp_sees_nothing = 0;
+	while (vp_index < vp_positions.size())
+	{
+		// Check if all triangles viewed by vp have above the min_view_redundancy, and can be removed
+		bool can_remove = true;
+		if (vp_to_mesh_map[vp_index].size() == 0)
+		{
+			vp_index++;
+			count_vp_sees_nothing++;
+			continue; // TODO, need better way. Each vp should be able to view its assigned mesh. 
+			// Maybe have the vp move back from surface? Incident angle though?
+		}
+		for (size_t i = 0; i < vp_to_mesh_map[vp_index].size(); i++)
+		{
+			int mesh_index_i_of_vp = vp_to_mesh_map[vp_index][i];
+			if (mesh_to_vp_map[mesh_index_i_of_vp].size() <= min_view_redundancy_)
+			{
+				vp_index++;
+				can_remove = false;
+				break;
+			}
+		}
+		// TODO swap to pointers. For now just make a vp_keep vector. Will be faster too. 
+		if (can_remove)
+		{
+			vp_keep[vp_index] = false;
+			count_removed++;
+			// Update the mesh to viewpoint map to not include this viewpoint
+			for (size_t i = 0; i < vp_to_mesh_map[vp_index].size(); i++)
+			{
+				int mesh_index_i_of_vp = vp_to_mesh_map[vp_index][i];
+				std::vector<int>::iterator position = std::find(
+					mesh_to_vp_map[mesh_index_i_of_vp].begin(), 
+					mesh_to_vp_map[mesh_index_i_of_vp].end(), 
+					vp_index); // looks for vp_index 
+				if (position != mesh_to_vp_map[mesh_index_i_of_vp].end())
+				{
+					mesh_to_vp_map[mesh_index_i_of_vp].erase(position);
+				}
+			}
+			vp_index++; // TODO remove later when switch to pointers
+		}
+	}
+	RCLCPP_INFO(this->get_logger(), "Finished Trimming");
+	RCLCPP_INFO_STREAM(this->get_logger(), "Number VPs that can't see anything (and kept): " << count_vp_sees_nothing);
+	RCLCPP_INFO_STREAM(this->get_logger(), "Number of VPs before and after: " 
+		<< vp_positions.size() 
+		<< " -> " 
+		<< vp_positions.size() - count_removed);
+
+    // check how many meshes can't be seen
+    mesh_not_seen_count = 0;
+    for (size_t j = 0; j < mesh->size(); ++j)
+	{
+        int vp_count = mesh_to_vp_map[j].size();
+        if (vp_count == 0)
+        {
+            mesh_not_seen_count++;
+        }
+    }
+    RCLCPP_WARN(this->get_logger(), "%d Meshes not seen by view points after reduction", mesh_not_seen_count);
+
+	// Visualize the updates after trimming
+	if (this->visualize_mesh_)
+	{
+		visualization_msgs::msg::Marker marker = this->create_mesh_visualization_msg(true);
+		// RCLCPP_INFO(this->get_logger(), "Publishing the mesh visualization with removed vps!");
+		mesh_colored_as_views_after_trim_->publish(marker);
+		visualization_msgs::msg::MarkerArray marker_array = this->create_vps_visualization_msg(true);
+		// RCLCPP_INFO(this->get_logger(), "Publishing the reduced number of vps!");
+		vps_after_trim_->publish(marker_array);	
+	}
+	RCLCPP_INFO_STREAM(this->get_logger(), "Total time to solve: " << this->now().seconds() - start_time.seconds()); 
+
+	return true;
+}
+
+bool InspectionPlanner::mesh_to_greedy_vps()
+{
+	RCLCPP_INFO(this->get_logger(), "Running Greedy VP Creation");
+	auto start_time = this->now();
+
+	// ===== 体素口径：覆盖面 = ESDF 的外表面体素 =====
+	if (voxel_mode_)
+	{
+		if (!create_vps_for_all_voxels())
+		{
+			return false;
+		}
+		if (this->visualize_mesh_)
+		{
+			all_vps_publisher_->publish(this->create_vps_visualization_msg());
+		}
+
+		determine_visibility_voxels(true);
+
+		int not_seen = 0;
+		for (int t = 0; t < target_count_; ++t)
+		{
+			if (mesh_to_vp_map[t].empty())
+			{
+				not_seen++;
+			}
+		}
+		RCLCPP_WARN_STREAM(this->get_logger(), not_seen << " / " << target_count_
+			<< " surface voxels unseen by ANY viewpoint before selection ("
+			<< (100.0 * not_seen / std::max(1, target_count_)) << "%)");
+
+		if (this->visualize_mesh_)
+		{
+			mesh_colored_as_views_->publish(this->create_mesh_visualization_msg(true));
+			vps_redundancy_publisher_->publish(this->create_vps_visualization_msg(true));
+		}
+
+		double coverage = 0.0;
+		if (!greedy_select_voxels(coverage))
+		{
+			return false;
+		}
+		if (this->visualize_mesh_)
+		{
+			mesh_colored_as_views_after_trim_->publish(this->create_mesh_visualization_msg(true));
+			vps_after_trim_->publish(this->create_vps_visualization_msg(true));
+		}
+		RCLCPP_INFO_STREAM(this->get_logger(), "Total time to find vps: "
+			<< this->now().seconds() - start_time.seconds());
+		return true;
+	}
+
+	if (!mesh)
+	{
+		RCLCPP_ERROR(this->get_logger(), "Called VP sampling, but there is no mesh! Exiting");
+		return false;
+	}
+
+	// Create viewpoint for all triangles
+	if (!create_vps_for_all_triangles())
+	{
+		return false;
+	}
+	
+	if (this->visualize_mesh_)
+	{
+		visualization_msgs::msg::MarkerArray marker_array = this->create_vps_visualization_msg();
+		RCLCPP_INFO(this->get_logger(), "Publishing the vps!");
+		all_vps_publisher_->publish(marker_array);
+	}
+
+	// Calculate visibility and view redundancy for each surface.
+	determine_visibility(true);
+        
+    // check how many meshes can't be seen
+    int mesh_not_seen_count = 0;
+    for (size_t j = 0; j < mesh->size(); ++j)
+	{
+        int vp_count = mesh_to_vp_map[j].size();
+        if (vp_count == 0)
+        {
+            mesh_not_seen_count++;
+        }
+	}
+    mesh_to_vp_map.clear();
+    mesh_to_vp_map.resize(mesh->size());
+    RCLCPP_WARN(this->get_logger(), "%d Meshes not seen by view points before reduction", mesh_not_seen_count);
+
+	// Visualize with redundancy as color. 
+	if (this->visualize_mesh_)
+	{
+		visualization_msgs::msg::Marker marker = this->create_mesh_visualization_msg(true);
+		RCLCPP_DEBUG(this->get_logger(), "Publishing the mesh visualization with redundancy color!");
+		mesh_colored_as_views_->publish(marker);
+		visualization_msgs::msg::MarkerArray marker_array = this->create_vps_visualization_msg(true);
+		RCLCPP_DEBUG(this->get_logger(), "Publishing the vps with color based on number mesh seen!");
+		vps_redundancy_publisher_->publish(marker_array);
+	}
+
+	// Greedily keep nodes
+	RCLCPP_INFO(this->get_logger(), "**Greedily selecting nodes**");
+	vp_keep.resize(vp_positions.size(), false);
+	std::fill(vp_keep.begin(), vp_keep.end(), false);
+	int count_added = 0;
+	int count_vp_sees_nothing = 0;
+
+	std::vector<std::pair<int, int>> vp_to_value_pair;
+	for (size_t i = 0; i < vp_to_mesh_map.size(); i++)
+	{
+		// If vp has a score of 0, add right away and don't add to sort pair list
+		if (vp_to_mesh_map[i].size() == 0)
+		{
+			count_vp_sees_nothing++;
+			count_added++;
+			vp_keep[i] = true;
+			continue; // TODO, need better way. Each vp should be able to view its assigned mesh. 
+			// Maybe have the vp move back from surface? Incident angle though?
+			// This shouldn't happen in the future. Means there isn't full coverage. But best to its
+			// abilities. 
+		}
+		
+		// Create new entry
+		vp_to_value_pair.push_back(std::make_pair(i, vp_to_mesh_map[i].size()));
+	}
+	// Sort the vector of pairs based on value
+	sort(vp_to_value_pair.begin(), vp_to_value_pair.end(), [=](std::pair<int, int>& a, std::pair<int, int>& b)
+	{
+		return a.second > b.second;
+	}
+	);
+
+	RCLCPP_INFO_STREAM(this->get_logger(), "High vp index and value: " << vp_to_value_pair.front().first << ", " << vp_to_value_pair.front().second);
+	RCLCPP_INFO_STREAM(this->get_logger(), "Low vp index and value: " << vp_to_value_pair.back().first << ", " << vp_to_value_pair.back().second);
+    
+    // Make copies of the maps
+    auto vp_to_mesh_map_copy = vp_to_mesh_map;
+    auto mesh_to_vp_map_copy = mesh_to_vp_map;
+        
+    // Initialize true maps to keep track of selected viewpoints and meshes
+    std::vector<std::vector<int>> true_vp_to_mesh_map(vp_to_mesh_map.size());
+    std::vector<std::vector<int>> true_mesh_to_vp_map(mesh_to_vp_map.size());
+
+    // Main loop to greedily select viewpoints
+    while (!vp_to_value_pair.empty()) {
+        // Find the largest vp_to_value_pair
+        auto max_it = std::max_element(vp_to_value_pair.begin(), vp_to_value_pair.end(),
+                                    [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                                        return a.second < b.second;
+                                    });
+
+        // Check if the maximum element's second value is zero
+        if (max_it->second == 0) {
+            break;
+        }
+
+        // Commit it to vp_keep
+        int top_vp_index = max_it->first;
+        vp_keep[top_vp_index] = true;
+
+        // Add the selected viewpoint and its meshes to the true maps
+        true_vp_to_mesh_map[top_vp_index] = vp_to_mesh_map[top_vp_index];
+        for (const auto& mesh : vp_to_mesh_map[top_vp_index]) {
+            true_mesh_to_vp_map[mesh].push_back(top_vp_index);
+        }
+
+        // Remove it from vp_to_value_pair
+        vp_to_value_pair.erase(max_it);
+
+
+        // Update vp_to_mesh_map_copy and remove meshes seen by that vp if they meet min_view_redundancy_
+        std::vector<int> meshes_to_remove = vp_to_mesh_map_copy[top_vp_index];
+        for (int mesh : meshes_to_remove) {
+            if (true_mesh_to_vp_map[mesh].size() >= min_view_redundancy_) {
+                for (auto& vp_meshes : vp_to_mesh_map_copy) {
+                    vp_meshes.erase(std::remove(vp_meshes.begin(), vp_meshes.end(), mesh), vp_meshes.end());
+                }
+            }
+        }
+
+        // Reset vp_to_value_pair
+        vp_to_value_pair.clear();
+        for (size_t i = 0; i < vp_to_mesh_map_copy.size(); i++) {
+            if (!vp_keep[i]) {
+                vp_to_value_pair.push_back(std::make_pair(i, vp_to_mesh_map_copy[i].size()));
+            }
+        }
+
+        count_added++;
+    }
+
+    // Replace the original maps with the true maps
+    vp_to_mesh_map = std::move(true_vp_to_mesh_map);
+    mesh_to_vp_map = std::move(true_mesh_to_vp_map);
+
+	RCLCPP_INFO(this->get_logger(), "Finished vp selection");
+	RCLCPP_INFO_STREAM(this->get_logger(), "Number VPs that can't see anything (and kept): " << count_vp_sees_nothing);
+	RCLCPP_INFO_STREAM(this->get_logger(), "Number of VPs before and after: " 
+		<< vp_positions.size() 
+		<< " -> " 
+		<< count_added);
+
+	// Visualize the updates after trimming
+	if (this->visualize_mesh_)
+	{
+		visualization_msgs::msg::Marker marker = this->create_mesh_visualization_msg(true);
+		RCLCPP_DEBUG(this->get_logger(), "Publishing the mesh visualization with removed vps!");
+		mesh_colored_as_views_after_trim_->publish(marker);
+		visualization_msgs::msg::MarkerArray marker_array = this->create_vps_visualization_msg(true);
+		RCLCPP_DEBUG(this->get_logger(), "Publishing the reduced number of vps!");
+		vps_after_trim_->publish(marker_array);	
+	}
+	RCLCPP_INFO_STREAM(this->get_logger(), "Total time to find vps: " << this->now().seconds() - start_time.seconds()); 
+    
+    // check how many meshes can't be seen
+    mesh_not_seen_count = 0;
+    for (size_t j = 0; j < mesh->size(); ++j)
+	{
+        int vp_count = mesh_to_vp_map[j].size();
+        if (vp_count == 0)
+        {
+            mesh_not_seen_count++;
+        }
+	}
+    RCLCPP_WARN(this->get_logger(), "%d Meshes not seen by view points after reduction", mesh_not_seen_count);
+
+	return true;
+}
+
+// ===================== 体素口径实现 =====================
+
+bool InspectionPlanner::make_viewpoint_pose(const Eigen::Vector3f &p, const Eigen::Vector3f &n,
+                                            Eigen::Vector3f &c_out, Eigen::Vector3f &axis_out, int &kind) const
+{
+	const float margin = static_cast<float>(min_distance_);
+	const float dmax = static_cast<float>(distance_from_surface_);
+	const float cos_inc = static_cast<float>(std::cos(max_incidence_angle_ * M_PI / 180.0));
+	const float tan_inc = static_cast<float>(std::tan(max_incidence_angle_ * M_PI / 180.0)) * 0.95f;
+
+	auto inBand = [&](const Eigen::Vector3f &c) {
+		return c.z() >= min_height_ && c.z() <= max_height_;
+	};
+	// 位姿合法性：入射角（相对该体素法线）+ 视线不被挡
+	auto accept = [&](const Eigen::Vector3f &c) -> bool {
+		const Eigen::Vector3f d = p - c;
+		const float len = d.norm();
+		if (len < 1e-4f)
+		{
+			return false;
+		}
+		const Eigen::Vector3f u = d / len;
+		if (-n.dot(u) < cos_inc)
+		{
+			return false;
+		}
+		if (is_occluded(c, p))
+		{
+			return false;
+		}
+		c_out = c;
+		axis_out = u;  // 相机轴指向目标体素
+		return true;
+	};
+
+	// 0) 基准：沿法线取最大工作距离
+	{
+		const Eigen::Vector3f c = p + n * dmax;
+		if (inBand(c) && esdf_.signedDistance(c) >= margin && accept(c))
+		{
+			kind = 0;
+			return true;
+		}
+	}
+
+	// 1) 径向修复：缩短工作距离。主要是机腹——c.z 随 d 减小而抬高，回到高度带内
+	for (float f : {0.80f, 0.66f, 0.53f})
+	{
+		const Eigen::Vector3f c = p + n * (dmax * f);
+		if (inBand(c) && esdf_.signedDistance(c) >= margin && accept(c))
+		{
+			kind = 1;
+			return true;
+		}
+	}
+
+	// 2) 横向修复：沿 ∇sdf 往空旷处挪。主要是凹角——侧向净空不足，仅改距离无效
+	for (float f : {1.0f, 0.66f})
+	{
+		Eigen::Vector3f c = p + n * (dmax * f);
+		for (int it = 0; it < 6; ++it)
+		{
+			if (inBand(c) && esdf_.signedDistance(c) >= margin && accept(c))
+			{
+				kind = 2;
+				return true;
+			}
+			const float s = esdf_.signedDistance(c);
+			const Eigen::Vector3f g = esdf_.gradient(c);
+			c += g * std::min(std::max(margin - s, 0.08f), 0.30f);
+
+			const Eigen::Vector3f t = c - p;
+			const float dn = t.dot(n);
+			const Eigen::Vector3f lat = t - n * dn;
+			// 侧向位移必须留在入射角锥内，否则这个视点拍的就不是这个面了
+			if (dn < 0.3f || lat.norm() > dn * tan_inc)
+			{
+				break;
+			}
+		}
+	}
+	return false;
+}
+
+bool InspectionPlanner::create_vps_for_all_voxels()
+{
+	RCLCPP_INFO(this->get_logger(), "**Creating all vps (voxel-based)**");
+	vp_positions.clear();
+	vp_orientation_vec.clear();
+	mesh_surface_normals.clear();
+
+	const int S = voxel_surface_.size();
+	mesh_surface_normals.reserve(S);
+	for (int s = 0; s < S; ++s)
+	{
+		mesh_surface_normals.push_back(voxel_surface_.normal(s));
+	}
+
+	vp_positions.reserve(S);
+	vp_orientation_vec.reserve(S);
+	int kind_cnt[3] = {0, 0, 0};
+	int fail_height = 0, fail_collision = 0, fail_other = 0;
+	double sum_standoff = 0.0;
+	int short_standoff = 0;
+
+	for (int s = 0; s < S; ++s)
+	{
+		const Eigen::Vector3f p = voxel_surface_.position(s);
+		const Eigen::Vector3f n = voxel_surface_.normal(s);
+
+		Eigen::Vector3f c, axis;
+		int kind = -1;
+		if (!make_viewpoint_pose(p, n, c, axis, kind))
+		{
+			// 记录"基准位姿"为何失败，用于区分机腹与凹角
+			const Eigen::Vector3f c0 = p + n * static_cast<float>(distance_from_surface_);
+			if (c0.z() < min_height_ || c0.z() > max_height_)
+			{
+				fail_height++;
+			}
+			else if (esdf_.signedDistance(c0) < static_cast<float>(min_distance_))
+			{
+				fail_collision++;
+			}
+			else
+			{
+				fail_other++;
+			}
+			continue;
+		}
+		kind_cnt[kind]++;
+		const double d = (c - p).norm();
+		sum_standoff += d;
+		if (d < 0.95 * distance_from_surface_)
+		{
+			short_standoff++;
+		}
+		vp_positions.push_back(c);
+		vp_orientation_vec.push_back(axis);
+	}
+
+	vp_keep.assign(vp_positions.size(), true);  // 供可视化；greedy 阶段会重置为 false
+	RCLCPP_INFO_STREAM(this->get_logger(), "VPs from " << S << " surface voxels -> " << vp_positions.size()
+		<< " | base " << kind_cnt[0]
+		<< " + radial " << kind_cnt[1]
+		<< " + lateral " << kind_cnt[2]
+		<< " | unreachable: height " << fail_height
+		<< ", collision " << fail_collision
+		<< ", other " << fail_other);
+	RCLCPP_INFO_STREAM(this->get_logger(), "mean standoff " << (vp_positions.empty() ? 0.0 : sum_standoff / vp_positions.size())
+		<< " m | shortened (<95% of nominal) " << short_standoff);
+	return true;
+}
+
+void InspectionPlanner::determine_visibility_voxels(bool save_voxel_to_vp_map)
+{
+	RCLCPP_INFO(this->get_logger(), "Calculating visibility for vps (voxel-based)");
+	const auto start_time = this->now();
+
+	mesh_to_vp_map.assign(target_count_, {});
+	vp_to_mesh_map.assign(vp_positions.size(), {});
+
+	const double deg2rad = M_PI / 180.0;
+	const float cos_fov = static_cast<float>(std::cos(camera_half_fov_ * deg2rad));
+	const float cos_inc = static_cast<float>(std::cos(max_incidence_angle_ * deg2rad));
+	const float dmax = static_cast<float>(max_view_distance_);
+	const float dmax2 = dmax * dmax;
+	const float rad = static_cast<float>(max_view_distance_ * std::tan(camera_half_fov_ * deg2rad));
+
+	std::vector<int> cand;
+	cand.reserve(8192);
+	long long tested = 0, gated = 0;
+
+	for (size_t i = 0; i < vp_positions.size(); ++i)
+	{
+		const Eigen::Vector3f c = vp_positions[i];
+		const Eigen::Vector3f a = vp_orientation_vec[i];
+
+		// 视锥的轴对齐包围盒（盒 ⊇ 锥：只会多取，绝不漏取）
+		const Eigen::Vector3f up = (std::abs(a.z()) < 0.9f)
+			? Eigen::Vector3f(0.f, 0.f, 1.f)
+			: Eigen::Vector3f(1.f, 0.f, 0.f);
+		Eigen::Vector3f e1 = a.cross(up);
+		if (e1.norm() < 1e-6f)
+		{
+			continue;
+		}
+		e1.normalize();
+		const Eigen::Vector3f e2 = a.cross(e1);
+		const Eigen::Vector3f tip = c + a * dmax;
+
+		Eigen::Vector3f lo = c;
+		Eigen::Vector3f hi = c;
+		for (int sx = -1; sx <= 1; sx += 2)
+		{
+			for (int sy = -1; sy <= 1; sy += 2)
+			{
+				const Eigen::Vector3f q = tip + e1 * (sx * rad) + e2 * (sy * rad);
+				lo = lo.cwiseMin(q);
+				hi = hi.cwiseMax(q);
+			}
+		}
+
+		voxel_surface_.queryBox(lo, hi, cand);
+		tested += static_cast<long long>(cand.size());
+
+		for (int t : cand)
+		{
+			const Eigen::Vector3f d = voxel_surface_.position(t) - c;
+			const float dist2 = d.squaredNorm();
+			if (dist2 > dmax2 || dist2 < 1e-8f)
+			{
+				continue;
+			}
+			const float dist = std::sqrt(dist2);
+			const Eigen::Vector3f u = d / dist;
+			if (a.dot(u) < cos_fov)                       // 视场角（相机轴）
+			{
+				continue;
+			}
+			if (mesh_surface_normals[t].dot(-u) < cos_inc)  // 入射角（该体素自己的法线）
+			{
+				continue;
+			}
+			gated++;
+			if (is_occluded(c, voxel_surface_.position(t)))
+			{
+				continue;
+			}
+			vp_to_mesh_map[i].push_back(t);
+			if (save_voxel_to_vp_map)
+			{
+				mesh_to_vp_map[t].push_back(static_cast<int>(i));
+			}
+		}
+	}
+
+	long long edges = 0;
+	for (const auto &lst : vp_to_mesh_map)
+	{
+		edges += static_cast<long long>(lst.size());
+	}
+	RCLCPP_INFO_STREAM(this->get_logger(), "Time to calc visibility: " << this->now().seconds() - start_time.seconds());
+	RCLCPP_INFO_STREAM(this->get_logger(), "candidates " << tested
+		<< " | passed geometry " << gated
+		<< " | occluded " << (gated - edges)
+		<< " | visibility edges " << edges);
+}
+
+bool InspectionPlanner::greedy_select_voxels(double &coverage_out)
+{
+	const int V = static_cast<int>(vp_positions.size());
+	const int T = target_count_;
+	const int r = std::max(1, static_cast<int>(min_view_redundancy_));
+
+	vp_keep.assign(V, false);
+	std::vector<int> cover_count(T, 0);
+
+	// 懒贪心：堆里只存上一次算的增益，弹出时重算；增益单调不增，结果与逐轮贪心一致
+	std::priority_queue<std::pair<int, int>> heap;
+	int see_nothing = 0;
+	for (int v = 0; v < V; ++v)
+	{
+		if (vp_to_mesh_map[v].empty())
+		{
+			see_nothing++;  // 看不到任何体素的视点直接丢弃，不再像旧实现那样无条件保留
+			continue;
+		}
+		heap.push({static_cast<int>(vp_to_mesh_map[v].size()), v});
+	}
+
+	int selected = 0;
+	while (!heap.empty())
+	{
+		const std::pair<int, int> top = heap.top();
+		heap.pop();
+		const int v = top.second;
+
+		int true_gain = 0;
+		for (int t : vp_to_mesh_map[v])
+		{
+			if (cover_count[t] < r)
+			{
+				true_gain++;
+			}
+		}
+		if (true_gain == 0)
+		{
+			continue;
+		}
+		if (true_gain != top.first)
+		{
+			heap.push({true_gain, v});
+			continue;
+		}
+
+		vp_keep[v] = true;
+		selected++;
+		for (int t : vp_to_mesh_map[v])
+		{
+			if (cover_count[t] < r)
+			{
+				cover_count[t]++;
+			}
+		}
+	}
+
+	// 冗余修剪：某视点覆盖的每个目标都还有 > r 个视点在看着，就可以删掉
+	int removed = 0;
+	for (int v = V - 1; v >= 0; --v)
+	{
+		if (!vp_keep[v])
+		{
+			continue;
+		}
+		bool can_remove = true;
+		for (int t : vp_to_mesh_map[v])
+		{
+			if (cover_count[t] <= r)
+			{
+				can_remove = false;
+				break;
+			}
+		}
+		if (!can_remove)
+		{
+			continue;
+		}
+		vp_keep[v] = false;
+		removed++;
+		for (int t : vp_to_mesh_map[v])
+		{
+			cover_count[t]--;
+		}
+	}
+
+	int covered = 0;
+	long long sum = 0;
+	for (int t = 0; t < T; ++t)
+	{
+		if (cover_count[t] > 0)
+		{
+			covered++;
+			sum += cover_count[t];
+		}
+	}
+	coverage_out = (T > 0) ? static_cast<double>(covered) / T : 0.0;
+
+	RCLCPP_INFO_STREAM(this->get_logger(), "Greedy: candidates " << V
+		<< " (see-nothing " << see_nothing << ") -> selected " << selected
+		<< " -> after redundancy trim " << (selected - removed));
+	RCLCPP_INFO_STREAM(this->get_logger(), "Coverage (voxel): " << covered << " / " << T
+		<< " = " << (coverage_out * 100.0) << " % | uncovered " << (T - covered)
+		<< " | mean redundancy " << (covered ? static_cast<double>(sum) / covered : 0.0));
+	return true;
+}
+
+bool InspectionPlanner::is_collision(Eigen::Vector3f point) const
+{
+	if (point.z() < min_height_ || point.z() > max_height_) // min_distance
+	{
+		return true;
+	}
+
+	// ESDF 版：一次查询覆盖"在机体内"(sdf<0) 与"离表面太近"(sdf<min_distance)
+	if (!esdf_.empty())
+	{
+		return esdf_.signedDistance(point) < static_cast<float>(min_distance_);
+	}
+
+	// 兜底：ESDF 未加载时沿用原逐面距离
+	for (size_t j = 0; j < mesh->size(); j++)
+	{
+		// Check endpoints for being close to the mesh
+		const mesh_utils::Triangle& triangle = (*mesh)[j];
+		if (mesh_utils::point_to_triangle_distance(point, triangle) < min_distance_)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// Checks for collisions of a line segment between index vp_i and vp_j of the vp_positions
+bool InspectionPlanner::is_collision(int vp_i, int vp_j) const
+{
+	// TODO RRT*, especially for nodes that have no connections
+	// Could use BVH, Octree, or k-d tree to speed up, octomap TODO BVH if need to save time or later.
+	Eigen::Vector3f first_state = vp_positions[vp_i];
+	Eigen::Vector3f last_state = vp_positions[vp_j];
+
+	// Check for collision with ground
+	if (first_state.z() < min_height_ || last_state.z() < min_height_
+		|| first_state.z() > max_height_ || last_state.z() > max_height_)
+	{
+		return true;
+	}
+
+	// Check mesh
+	// ESDF 版：沿航段取样 sdf，最小值 < min_distance 即视为碰撞
+	// （内部为负，因此"穿进机体"和"擦着蒙皮飞"由同一个判据覆盖，不再逐面求距离）
+	if (!esdf_.empty())
+	{
+		return esdf_.segmentBelow(first_state, last_state, static_cast<float>(min_distance_));
+	}
+
+	for (size_t j = 0; j < mesh->size(); j++)
+	{
+		const mesh_utils::Triangle& triangle = (*mesh)[j];
+		// Could technically not check the endpoints because they are already checked
+		if (mesh_utils::point_to_triangle_distance(first_state, triangle) < min_distance_ ||
+			mesh_utils::point_to_triangle_distance(last_state, triangle) < min_distance_ ||
+			mesh_utils::closest_distance_between_segments(first_state, last_state, triangle.vertices[0], triangle.vertices[1]) < min_distance_ ||
+			mesh_utils::closest_distance_between_segments(first_state, last_state, triangle.vertices[1], triangle.vertices[2]) < min_distance_ ||
+			mesh_utils::closest_distance_between_segments(first_state, last_state, triangle.vertices[2], triangle.vertices[0]) < min_distance_)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool InspectionPlanner::is_occluded(const Eigen::Vector3f &from, const Eigen::Vector3f &to, int skip_face) const
+{
+	// ESDF 版：沿射线步进，进入实体内部（sdf<0）即判为遮挡。
+	// 末端 2 个体素跳过——目标点本身贴在机体表面上，不跳过会让每条视线都"撞到自己"。
+	if (!esdf_.empty())
+	{
+		return esdf_.segmentBelow(from, to, 0.f, 2.f * esdf_.pitch());
+	}
+
+	// 兜底：原逐面求交
+	for (size_t l = 0; l < mesh->size(); ++l)
+	{
+		if (static_cast<int>(l) == skip_face)
+		{
+			continue;
+		}
+		if (mesh_utils::segment_intersects_triangle(from, to, (*mesh)[l]))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool InspectionPlanner::solve_tsp()
+{
+	// TODO fix bnb or find better solver. Greedy can allow collisions, and hc isn't able to fix sometimes
+	RCLCPP_INFO(this->get_logger(), "Starting TSP");
+	auto start_time = this->now();
+	double collision_cost = 999999;
+	// Create vector of kept vp indexes to map (TODO swap out when switch to pointers)
+	std::vector<int> kept_vp_indexes;
+	for (size_t i = 0; i < vp_keep.size(); i++)
+	{
+		if (vp_keep[i])
+		{
+			kept_vp_indexes.push_back(i);
+		}
+	}
+	// Compute distance matrix
+	std::vector<std::vector<double>> distance;
+	distance.resize(kept_vp_indexes.size());
+	for (size_t i = 0; i < kept_vp_indexes.size(); i++)
+	{
+		distance[i].resize(kept_vp_indexes.size());
+		for (size_t j = 0; j <= i; j++) // Only iterate up to i
+		{
+			if (!is_collision(kept_vp_indexes[i], kept_vp_indexes[j]))
+			{
+				double dist = (vp_positions[kept_vp_indexes[i]] - vp_positions[kept_vp_indexes[j]]).norm();
+				distance[i][j] = dist;
+				distance[j][i] = dist;
+			}
+			else
+			{
+				distance[i][j] = collision_cost;
+				distance[j][i] = collision_cost;
+			}
+		}
+	}
+
+	RCLCPP_INFO_STREAM(this->get_logger(), "Time to calc distances: " << this->now().seconds() - start_time.seconds()); 
+	start_time = this->now();
+	// check for the case where none can connect to a node
+	std::vector<size_t> rows_to_remove;
+	for (size_t i = 0; i < distance.size(); i++)
+	{
+		bool all_collision = true;
+		for (size_t j = 0; j < distance.size(); j++) // Only iterate up to i
+		{
+			if (distance[i][j] < collision_cost)
+			{
+				all_collision = false;
+				break;
+			}
+		}
+		if (all_collision)
+		{
+			// remove from keep list and remove from distance matrix
+			rows_to_remove.push_back(i);
+			vp_keep[kept_vp_indexes[i]] = false;
+		}
+	}
+
+	if (rows_to_remove.size() > 0)
+	{
+		RCLCPP_WARN_STREAM(this->get_logger(), "Removing " 
+			<< rows_to_remove.size() << " vps because no vps connect to them in a straight line\n"
+			<< "Could be due to geometry or vp being inside the mesh."); // TODO these viewpoints should have been made differently so this doesn't happen.
+		
+		// Remove rows from distance matrix
+		for (size_t i = 0; i < rows_to_remove.size(); i++)
+		{
+
+			distance.erase(distance.begin() + rows_to_remove[i] - i);
+			kept_vp_indexes.erase(kept_vp_indexes.begin() + rows_to_remove[i] - i);
+		}
+		// Remove columns from distance matrix
+		for (size_t i = 0; i < rows_to_remove.size(); i++)
+		{
+			for (size_t j = 0; j < distance.size(); j++)
+			{
+				distance[j].erase(distance[j].begin() + rows_to_remove[i] - i);
+			}
+		}
+	}
+	
+	// Solve TSP
+	RCLCPP_INFO_STREAM(this->get_logger(), "TSP solver method: " << tsp_method_); 
+	std::vector<int> tsp_index_order;
+	if (tsp_method_ == "ortools")
+	{
+		std::vector<std::vector<int>> distance_int;
+		double double_to_int_scale = 1000;
+		distance_int.resize(distance.size());
+		for (size_t i = 0; i < distance.size(); i++)
+		{
+			distance_int[i].resize(distance.size());
+			for (size_t j = 0; j <= i; j++) // Only iterate up to i
+			{
+				distance_int[i][j] = distance[i][j] * double_to_int_scale;
+				distance_int[j][i] = distance[j][i] * double_to_int_scale;
+			}
+		}
+		tsp_index_order = operations_research::Tsp(distance_int, tsp_solver_allowed_time_, this->get_logger());
+	}
+	else
+	{
+		RCLCPP_ERROR(this->get_logger(), "VP sampling failed");
+		return false;
+	}
+
+	std::ostringstream oss;
+	for (size_t i = 0; i < tsp_index_order.size(); i++)
+	{
+		oss << tsp_index_order[i] << ",";
+	}
+	RCLCPP_DEBUG_STREAM(this->get_logger(), oss.str());
+	
+	// Map indexes to true vp index and set 
+	for (size_t i = 0; i < tsp_index_order.size(); i++)
+	{
+		final_path.push_back(kept_vp_indexes[tsp_index_order[i]]);
+	}
+	RCLCPP_INFO_STREAM(this->get_logger(), "Time to solve TSP: " << this->now().seconds() - start_time.seconds()); 
+
+	// Visualize final path
+	if (final_path.size() > 0 && this->visualize_mesh_)
+	{
+		final_path_publisher_->publish(this->create_path_msg());
+		RCLCPP_DEBUG(this->get_logger(), "Publishing final path as nav_msgs/Path");
+	}
+
+	return true;
+}
+
+void InspectionPlanner::export_to_yaml()
+{
+	std::string file_name = ament_index_cpp::get_package_share_directory("aerial_inspection_planner") + "/inspection_path.yaml";
+	std::fstream oss(file_name, std::ios::out);
+
+	if (!oss.is_open()) {
+        RCLCPP_ERROR_STREAM(rclcpp::get_logger("export_to_file"), "Failed to open file: " << file_name);
+        return;
+    }
+
+	oss << "/drone_names: ['icarus']\n\n";
+	oss << "# Icarus Drone\n/icarus:\n  properties:\n    use_sim: True\n  pose:";
+	oss << "\n    initial:\n      position:\n        x: 2.5\n        y: -2.5\n        z: 2.0"; // TODO udpate initial position?? z position?
+	oss << "\n      orientation:\n        roll: 0.0\n        pitch: 0.0\n        yaw: 0.0";
+	oss << "\n  waypoints: [";
+
+	for (size_t j = 0; j < final_path.size(); ++j)
+	{
+		Eigen::Vector3f curr_point = vp_positions[final_path[j]];
+		Eigen::Vector3f curr_orient = vp_orientation_vec[final_path[j]];
+		if (j != 0)
+		{
+			oss << ",\n              ";
+		}
+		double yaw = mesh_utils::vector_to_yaw(curr_orient);
+		oss << "[" << curr_point.x() 
+			<< ", " << curr_point.y() 
+			<< ", " << curr_point.z()
+			<< ", " << yaw 
+			<< "]";
+	}
+	oss << "]";
+	oss.close();
+	RCLCPP_INFO_STREAM(this->get_logger(), "Finishing export to csv file: " << file_name);
+
+	// 另存完整姿态：原格式只有 yaw，俯视相机的朝向无法复现
+	const std::string pose_file =
+		ament_index_cpp::get_package_share_directory("aerial_inspection_planner") + "/inspection_path_poses.yaml";
+	std::fstream pf(pose_file, std::ios::out);
+	if (pf.is_open())
+	{
+		pf << "# [x, y, z, yaw, pitch]  m / rad | camera axis = -surface_normal, roll = 0\n";
+		pf << "# pitch > 0 means the optical axis points downward\n";
+		pf << "waypoints_pose: [";
+		for (size_t j = 0; j < final_path.size(); ++j)
+		{
+			const Eigen::Vector3f p = vp_positions[final_path[j]];
+			const Eigen::Vector3f o = vp_orientation_vec[final_path[j]];
+			const double yaw = std::atan2(o.y(), o.x());
+			const double pitch = std::asin(std::min(1.f, std::max(-1.f, -o.z())));
+			if (j != 0)
+			{
+				pf << ",\n              ";
+			}
+			pf << "[" << p.x() << ", " << p.y() << ", " << p.z()
+			   << ", " << yaw << ", " << pitch << "]";
+		}
+		pf << "]";
+		pf.close();
+		RCLCPP_INFO_STREAM(this->get_logger(), "Finishing export poses to: " << pose_file);
+	}
+}
+
+
+void InspectionPlanner::plan()
+{
+	RCLCPP_WARN(this->get_logger(), "Starting New Plan!");
+	auto start_time = this->now();
+	// Process stl file to mesh
+	// 体素口径下三角面不再是任何几何判据的来源，仅保留读入供 RViz 观察；mesh_name:=none 可完全跳过
+	RCLCPP_DEBUG(this->get_logger(), "Converting STL to Mesh");
+	this->mesh = std::make_unique<std::vector<mesh_utils::Triangle>>();
+	if (mesh_name_ == "none")
+	{
+		RCLCPP_INFO(this->get_logger(), "mesh_name=none — 跳过 STL，几何全部来自 ESDF");
+	}
+	else
+	{
+		this->mesh = mesh_utils::readSTLfile(
+			ament_index_cpp::get_package_share_directory(
+				"aerial_inspection_planner") + "/data/meshes/" + mesh_name_ + ".stl", this->get_logger());
+		if (this->mesh->size() == 0)
+		{
+			RCLCPP_ERROR(this->get_logger(), "STL error. Exiting");
+			return;
+		}
+	}
+
+	// 加载 ESDF：一次查询同时给出"在不在内部"和"离表面多远"
+	{
+		const std::string esdf_path =
+			ament_index_cpp::get_package_share_directory("aerial_inspection_planner") +
+			"/data/esdf/" + esdf_name_;
+		if (esdf_.load(esdf_path))
+		{
+			RCLCPP_INFO_STREAM(this->get_logger(), "Loaded ESDF: " << esdf_path
+				<< " grid " << esdf_.nx() << "x" << esdf_.ny() << "x" << esdf_.nz()
+				<< " @ " << esdf_.pitch() << " m");
+		}
+		else
+		{
+			RCLCPP_WARN(this->get_logger(),
+				("Failed to load ESDF from " + esdf_path + " — falling back to legacy parity + per-face distance").c_str());
+		}
+	}
+	// 由 ESDF 派生"外表面体素集"：既是覆盖目标，也是候选视点的来源
+	target_count_ = static_cast<int>(mesh->size());
+	voxel_mode_ = false;
+	if (!esdf_.empty() && voxel_coverage_)
+	{
+		const auto t_build = this->now();
+		voxel_surface_.build(esdf_, 0.5);
+		if (!voxel_surface_.empty())
+		{
+			voxel_mode_ = true;
+			target_count_ = voxel_surface_.size();
+			RCLCPP_INFO_STREAM(this->get_logger(), "Surface voxels: " << target_count_
+				<< " (build " << this->now().seconds() - t_build.seconds() << " s) — coverage unit = voxel");
+		}
+	}
+	if (!voxel_mode_)
+	{
+		RCLCPP_WARN(this->get_logger(), "Voxel coverage unavailable — fallback to triangle coverage");
+	}
+
+	// Visualize mesh
+	if (this->visualize_mesh_ && mesh)
+	{
+		visualization_msgs::msg::Marker marker = this->create_mesh_visualization_msg();
+		RCLCPP_INFO(this->get_logger(), "Visualizing Mesh. Waiting for 3 seconds for Rviz to start...");
+		rclcpp::sleep_for(std::chrono::seconds{3});
+		// RCLCPP_INFO(this->get_logger(), "Publishing the mesh visualization!");
+		mesh_publisher_->publish(marker);
+	}
+
+	// Process mesh file to VPs
+	bool sampling_success = false;
+	if (planner_type_ == "iterative")
+	{
+		sampling_success = this->mesh_to_iterative_vps();
+	}
+	else if (planner_type_ == "greedy")
+	{
+		sampling_success = this->mesh_to_greedy_vps();
+	}
+	else
+	{
+		RCLCPP_ERROR(this->get_logger(), "planner_type doesn't match existing method");
+		return;
+	}
+	
+	if (!sampling_success)
+	{
+		RCLCPP_ERROR(this->get_logger(), "VP sampling failed");
+		return;
+	}
+
+
+	// Process VPs to graph or directly optimize
+	// Find path between vps
+	RCLCPP_INFO(this->get_logger(), "**Solving for flight path**");
+	bool success_tsp = this->solve_tsp(); 
+	if (!success_tsp || final_path.size() == 0)
+	{
+		RCLCPP_ERROR_STREAM(this->get_logger(), "TSP failed? Path size: " << final_path.size());
+		return;
+	}
+
+	double path_length = 0;
+	Eigen::Vector3f prev_vp_pos = vp_positions[final_path[0]];
+	for (size_t j = 1; j < final_path.size(); ++j)
+	{
+		Eigen::Vector3f cur_vp_pos = vp_positions.at(final_path[j]);
+		path_length += (prev_vp_pos - cur_vp_pos).norm();
+		prev_vp_pos = cur_vp_pos;
+	}
+	RCLCPP_INFO_STREAM(this->get_logger(), "Final path length: " << path_length);
+    if (path_length > 999999)
+    {
+        RCLCPP_WARN(this->get_logger(), "!Path has collision with object! A possible solution is to increase time to solve.");
+    }
+	
+	RCLCPP_WARN(this->get_logger(), "Finished making plan!");
+	RCLCPP_INFO_STREAM(this->get_logger(), "Total Time: " << this->now().seconds() - start_time.seconds()); 
+
+	if (export_to_yaml_)
+	{
+		RCLCPP_INFO_STREAM(this->get_logger(), "Exporting to CSV...");
+		this->export_to_yaml();
+	}
+
+	return;
+}
+
+int main(int argc, char * argv[])
+{
+	rclcpp::init(argc, argv);
+	auto planner_node = std::make_shared<InspectionPlanner>();
+	planner_node->plan();
+	// rclcpp::spin(planner_node);
+	rclcpp::shutdown();
+	return 0;
+}

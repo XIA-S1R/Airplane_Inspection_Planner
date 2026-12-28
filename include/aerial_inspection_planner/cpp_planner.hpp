@@ -49,6 +49,7 @@ private:
 	std::string esdf_name_;
 	double rviz_scale_;
 	bool export_to_yaml_;
+	std::string dump_dir_;   // 非空时把表面体素/候选视点/可见性边/选点结果落盘（供离线分析，默认关闭）
 
 	std::unique_ptr<std::vector<mesh_utils::Triangle>> mesh; // triangle mesh
 	EsdfGrid esdf_;                                          // 有符号距离场
@@ -85,4 +86,5 @@ private:
 	// 视线是否被机体挡住：from -> to 沿射线的首个实体命中（ESDF 步进，与三角面数无关）
 	bool is_occluded(const Eigen::Vector3f &from, const Eigen::Vector3f &to, int skip_face = -1) const;
 	void export_to_yaml();
+	void dump_plan_data();
 };

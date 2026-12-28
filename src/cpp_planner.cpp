@@ -1,6 +1,8 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <queue>
 
 #include "aerial_inspection_planner/cpp_planner.hpp"
@@ -35,6 +37,7 @@ InspectionPlanner::InspectionPlanner()
 	this->declare_parameter("voxel_coverage", true);
 	this->declare_parameter("rviz_scale", 1.0);
 	this->declare_parameter("export_to_yaml", false);
+	this->declare_parameter("dump_dir", "");
 	get_parameter("visualize_mesh", visualize_mesh_);
 	get_parameter("distance_from_surface", distance_from_surface_);
 	get_parameter("min_height", min_height_);
@@ -52,6 +55,7 @@ InspectionPlanner::InspectionPlanner()
 	get_parameter("voxel_coverage", voxel_coverage_);
 	get_parameter("rviz_scale", rviz_scale_);
 	get_parameter("export_to_yaml", export_to_yaml_);
+	get_parameter("dump_dir", dump_dir_);
 }
 
 visualization_msgs::msg::Marker InspectionPlanner::create_voxel_visualization_msg(bool color_as_redundancy)
@@ -1613,8 +1617,89 @@ void InspectionPlanner::plan()
 		RCLCPP_INFO_STREAM(this->get_logger(), "Exporting to CSV...");
 		this->export_to_yaml();
 	}
+	if (!dump_dir_.empty())
+	{
+		this->dump_plan_data();
+	}
 
 	return;
+}
+
+// 离线分析用落盘：表面体素 / 候选视点 / 可见性 CSR / 选点结果。仅在 dump_dir 非空时调用。
+void InspectionPlanner::dump_plan_data()
+{
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	fs::create_directories(dump_dir_, ec);
+	const std::string dir = dump_dir_ + "/";
+	auto writeBin = [&](const std::string &name, const void *data, size_t bytes) {
+		std::ofstream f(dir + name, std::ios::binary);
+		f.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(bytes));
+	};
+
+	const int T = voxel_surface_.size();
+	const int V = static_cast<int>(vp_positions.size());
+
+	std::vector<float> buf;
+	buf.resize(static_cast<size_t>(T) * 3);
+	for (int t = 0; t < T; ++t)
+	{
+		const Eigen::Vector3f &p = voxel_surface_.position(t);
+		buf[3 * t] = p.x(); buf[3 * t + 1] = p.y(); buf[3 * t + 2] = p.z();
+	}
+	writeBin("surface_pos.f32", buf.data(), buf.size() * sizeof(float));
+
+	for (int t = 0; t < T; ++t)
+	{
+		const Eigen::Vector3f &n = voxel_surface_.normal(t);
+		buf[3 * t] = n.x(); buf[3 * t + 1] = n.y(); buf[3 * t + 2] = n.z();
+	}
+	writeBin("surface_nrm.f32", buf.data(), buf.size() * sizeof(float));
+
+	buf.resize(static_cast<size_t>(V) * 3);
+	for (int v = 0; v < V; ++v)
+	{
+		const Eigen::Vector3f &p = vp_positions[v];
+		buf[3 * v] = p.x(); buf[3 * v + 1] = p.y(); buf[3 * v + 2] = p.z();
+	}
+	writeBin("vp_pos.f32", buf.data(), buf.size() * sizeof(float));
+
+	for (int v = 0; v < V; ++v)
+	{
+		const Eigen::Vector3f &a = vp_orientation_vec[v];
+		buf[3 * v] = a.x(); buf[3 * v + 1] = a.y(); buf[3 * v + 2] = a.z();
+	}
+	writeBin("vp_axis.f32", buf.data(), buf.size() * sizeof(float));
+
+	std::vector<int32_t> offsets(static_cast<size_t>(V) + 1, 0);
+	for (int v = 0; v < V; ++v)
+	{
+		offsets[v + 1] = offsets[v] + static_cast<int32_t>(vp_to_mesh_map[v].size());
+	}
+	writeBin("vis_offsets.i32", offsets.data(), offsets.size() * sizeof(int32_t));
+	std::vector<int32_t> targets;
+	targets.reserve(static_cast<size_t>(offsets[V]));
+	for (int v = 0; v < V; ++v)
+	{
+		for (int t : vp_to_mesh_map[v])
+		{
+			targets.push_back(static_cast<int32_t>(t));
+		}
+	}
+	writeBin("vis_targets.i32", targets.data(), targets.size() * sizeof(int32_t));
+
+	std::vector<uint8_t> keep(static_cast<size_t>(V), 0);
+	for (int v = 0; v < V && v < static_cast<int>(vp_keep.size()); ++v)
+	{
+		keep[v] = vp_keep[v] ? 1 : 0;
+	}
+	writeBin("vp_keep.u8", keep.data(), keep.size());
+
+	std::vector<int32_t> path(final_path.begin(), final_path.end());
+	writeBin("final_path.i32", path.data(), path.size() * sizeof(int32_t));
+
+	RCLCPP_INFO_STREAM(this->get_logger(), "Dumped plan data to " << dump_dir_
+		<< " | T=" << T << " V=" << V << " edges=" << offsets[V] << " path=" << path.size());
 }
 
 int main(int argc, char * argv[])

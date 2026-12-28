@@ -1,9 +1,13 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <numeric>
 #include <queue>
+#include <unordered_map>
 
 #include "aerial_inspection_planner/cpp_planner.hpp"
 #include "aerial_inspection_planner/mesh_utils.hpp"
@@ -38,6 +42,16 @@ InspectionPlanner::InspectionPlanner()
 	this->declare_parameter("rviz_scale", 1.0);
 	this->declare_parameter("export_to_yaml", false);
 	this->declare_parameter("dump_dir", "");
+	this->declare_parameter("candidate_mode", "voxel");
+	this->declare_parameter("sv_radius_scale", 0.25);
+	this->declare_parameter("sv_radius_m", 0.0);
+	this->declare_parameter("sv_max_angle_deg", 0.0);
+	this->declare_parameter("sv_alpha", 1.0);
+	this->declare_parameter("sv_gamma", 4.0);
+	this->declare_parameter("sv_gap_fill", true);
+	this->declare_parameter("sv_gap_oblique", false);
+	this->declare_parameter("sv_dedup_pos_m", 0.15);
+	this->declare_parameter("sv_dedup_ang_deg", 5.0);
 	get_parameter("visualize_mesh", visualize_mesh_);
 	get_parameter("distance_from_surface", distance_from_surface_);
 	get_parameter("min_height", min_height_);
@@ -56,6 +70,16 @@ InspectionPlanner::InspectionPlanner()
 	get_parameter("rviz_scale", rviz_scale_);
 	get_parameter("export_to_yaml", export_to_yaml_);
 	get_parameter("dump_dir", dump_dir_);
+	get_parameter("candidate_mode", candidate_mode_);
+	get_parameter("sv_radius_scale", sv_radius_scale_);
+	get_parameter("sv_radius_m", sv_radius_m_);
+	get_parameter("sv_max_angle_deg", sv_max_angle_deg_);
+	get_parameter("sv_alpha", sv_alpha_);
+	get_parameter("sv_gamma", sv_gamma_);
+	get_parameter("sv_gap_fill", sv_gap_fill_);
+	get_parameter("sv_gap_oblique", sv_gap_oblique_);
+	get_parameter("sv_dedup_pos_m", sv_dedup_pos_m_);
+	get_parameter("sv_dedup_ang_deg", sv_dedup_ang_deg_);
 }
 
 visualization_msgs::msg::Marker InspectionPlanner::create_voxel_visualization_msg(bool color_as_redundancy)
@@ -629,16 +653,161 @@ bool InspectionPlanner::mesh_to_greedy_vps()
 	// ===== 体素口径：覆盖面 = ESDF 的外表面体素 =====
 	if (voxel_mode_)
 	{
-		if (!create_vps_for_all_voxels())
+		if (candidate_mode_ == "sv_gapfill")
 		{
-			return false;
+			const auto t_sv0 = this->now();
+			int n_sv = 0, n_raw_sv_vps = 0;
+			if (!create_vps_sv_pool(n_sv, n_raw_sv_vps))
+			{
+				return false;
+			}
+			const double t_sv_s = this->now().seconds() - t_sv0.seconds();
+			const size_t n_sv_vps = vp_positions.size();
+
+			// Pass 1: 计算 SV 主池在全量 0.1m 表面体素上的可见性
+			mesh_to_vp_map.assign(target_count_, {});
+			vp_to_mesh_map.assign(n_sv_vps, {});
+			long long tested_main = 0, gated_main = 0, edges_main = 0;
+			const auto t_vm0 = this->now();
+			compute_visibility_range(0, n_sv_vps, true, tested_main, gated_main, edges_main);
+			const double t_vis_main_s = this->now().seconds() - t_vm0.seconds();
+
+			int uncov_before = 0;
+			for (int t = 0; t < target_count_; ++t)
+			{
+				if (mesh_to_vp_map[t].empty())
+				{
+					uncov_before++;
+				}
+			}
+
+			// Pass 2 (可选): 缺口补采——仅对 SV 主池未覆盖的残余体素调用三级 make_viewpoint_pose
+			long long tested_gap = 0, gated_gap = 0, edges_gap = 0;
+			int n_gap_added = 0, n_gap_dedup = 0, n_gap_unreach = 0;
+			double t_gap_gen_s = 0.0, t_vis_gap_s = 0.0;
+			if (sv_gap_fill_ && uncov_before > 0)
+			{
+				const auto t_gg0 = this->now();
+				const float cell_sz = 0.10f;
+				const float dedup_pos2 = 0.05f * 0.05f;
+				const float dedup_cos = static_cast<float>(std::cos(3.0 * M_PI / 180.0));
+				auto cellKey = [&](const Eigen::Vector3f &p) -> int64_t {
+					int64_t ix = static_cast<int64_t>(std::floor(p.x() / cell_sz));
+					int64_t iy = static_cast<int64_t>(std::floor(p.y() / cell_sz));
+					int64_t iz = static_cast<int64_t>(std::floor(p.z() / cell_sz));
+					return ((ix & 0x1FFFFFLL) << 42) | ((iy & 0x1FFFFFLL) << 21) | (iz & 0x1FFFFFLL);
+				};
+				std::unordered_map<int64_t, std::vector<int>> grid;
+				grid.reserve(n_sv_vps * 2 + 1024);
+				for (size_t i = 0; i < n_sv_vps; ++i)
+				{
+					grid[cellKey(vp_positions[i])].push_back(static_cast<int>(i));
+				}
+				auto isDup = [&](const Eigen::Vector3f &c, const Eigen::Vector3f &a) -> bool {
+					const int64_t cx = static_cast<int64_t>(std::floor(c.x() / cell_sz));
+					const int64_t cy = static_cast<int64_t>(std::floor(c.y() / cell_sz));
+					const int64_t cz = static_cast<int64_t>(std::floor(c.z() / cell_sz));
+					for (int dz = -1; dz <= 1; ++dz)
+					for (int dy = -1; dy <= 1; ++dy)
+					for (int dx = -1; dx <= 1; ++dx)
+					{
+						int64_t k = (((cx + dx) & 0x1FFFFFLL) << 42) | (((cy + dy) & 0x1FFFFFLL) << 21) | ((cz + dz) & 0x1FFFFFLL);
+						auto it = grid.find(k);
+						if (it == grid.end()) continue;
+						for (int idx : it->second)
+						{
+							if ((vp_positions[idx] - c).squaredNorm() < dedup_pos2 && vp_orientation_vec[idx].dot(a) > dedup_cos)
+							{
+								return true;
+							}
+						}
+					}
+					return false;
+				};
+
+				int n_gap_oblique_added = 0;
+				for (int t = 0; t < target_count_; ++t)
+				{
+					if (!mesh_to_vp_map[t].empty()) continue;
+					Eigen::Vector3f c, axis;
+					int kind = -1;
+					bool ok = make_viewpoint_pose(voxel_surface_.position(t), voxel_surface_.normal(t), c, axis, kind);
+					bool used_obl = false;
+					if (!ok && sv_gap_oblique_)
+					{
+						ok = make_oblique_viewpoint_pose(voxel_surface_.position(t), voxel_surface_.normal(t), c, axis);
+						used_obl = ok;
+					}
+					if (!ok)
+					{
+						n_gap_unreach++;
+						continue;
+					}
+					if (isDup(c, axis))
+					{
+						n_gap_dedup++;
+						continue;
+					}
+					const int new_idx = static_cast<int>(vp_positions.size());
+					vp_positions.push_back(c);
+					vp_orientation_vec.push_back(axis);
+					vp_to_mesh_map.emplace_back();
+					grid[cellKey(c)].push_back(new_idx);
+					n_gap_added++;
+					if (used_obl) n_gap_oblique_added++;
+				}
+				t_gap_gen_s = this->now().seconds() - t_gg0.seconds();
+
+				if (n_gap_added > 0)
+				{
+					const auto t_vg0 = this->now();
+					compute_visibility_range(n_sv_vps, vp_positions.size(), true, tested_gap, gated_gap, edges_gap);
+					t_vis_gap_s = this->now().seconds() - t_vg0.seconds();
+				}
+				RCLCPP_INFO_STREAM(this->get_logger(),
+					"[sv_gapfill] oblique=" << (sv_gap_oblique_ ? "on" : "off")
+					<< " oblique_added=" << n_gap_oblique_added);
+			}
+
+			vp_keep.assign(vp_positions.size(), true);
+			RCLCPP_INFO_STREAM(this->get_logger(),
+				"[sv_gapfill] SV=" << n_sv << " raw_sv_vps=" << n_raw_sv_vps
+				<< " sv_vps=" << n_sv_vps
+				<< " | uncov_before_gap=" << uncov_before
+				<< " (" << (100.0 * uncov_before / std::max(1, target_count_)) << "%)"
+				<< " | gap_fill=" << (sv_gap_fill_ ? "on" : "off")
+				<< " added=" << n_gap_added << " dedup=" << n_gap_dedup << " unreach=" << n_gap_unreach
+				<< " | total_vps=" << vp_positions.size());
+			RCLCPP_INFO_STREAM(this->get_logger(),
+				"[sv_gapfill] t_sv=" << t_sv_s << "s t_vis_main=" << t_vis_main_s
+				<< "s t_gap_gen=" << t_gap_gen_s << "s t_vis_gap=" << t_vis_gap_s
+				<< "s | edges_main=" << edges_main << " edges_gap=" << edges_gap
+				<< " total_edges=" << (edges_main + edges_gap)
+				<< " candidates=" << (tested_main + tested_gap)
+				<< " passed_geom=" << (gated_main + gated_gap));
+			RCLCPP_INFO_STREAM(this->get_logger(), "Time to calc visibility: " << (t_vis_main_s + t_vis_gap_s));
+			RCLCPP_INFO_STREAM(this->get_logger(), "candidates " << (tested_main + tested_gap)
+				<< " | passed geometry " << (gated_main + gated_gap)
+				<< " | occluded " << ((gated_main + gated_gap) - (edges_main + edges_gap))
+				<< " | visibility edges " << (edges_main + edges_gap));
 		}
-		if (this->visualize_mesh_)
+		else
+		{
+			if (!create_vps_for_all_voxels())
+			{
+				return false;
+			}
+			if (this->visualize_mesh_)
+			{
+				all_vps_publisher_->publish(this->create_vps_visualization_msg());
+			}
+			determine_visibility_voxels(true);
+		}
+
+		if (this->visualize_mesh_ && candidate_mode_ == "sv_gapfill")
 		{
 			all_vps_publisher_->publish(this->create_vps_visualization_msg());
 		}
-
-		determine_visibility_voxels(true);
 
 		int not_seen = 0;
 		for (int t = 0; t < target_count_; ++t)
@@ -933,6 +1102,52 @@ bool InspectionPlanner::make_viewpoint_pose(const Eigen::Vector3f &p, const Eige
 	return false;
 }
 
+bool InspectionPlanner::make_oblique_viewpoint_pose(const Eigen::Vector3f &p, const Eigen::Vector3f &n,
+                                                    Eigen::Vector3f &c_out, Eigen::Vector3f &axis_out) const
+{
+	const float margin = static_cast<float>(min_distance_);
+	const float dnom = static_cast<float>(distance_from_surface_);
+	const float dmax = static_cast<float>(max_view_distance_);
+	const double deg2rad = M_PI / 180.0;
+	const float cos_inc = static_cast<float>(std::cos(max_incidence_angle_ * deg2rad));
+
+	Eigen::Vector3f ref = (std::abs(n.z()) < 0.9f) ? Eigen::Vector3f(0.f, 0.f, 1.f) : Eigen::Vector3f(1.f, 0.f, 0.f);
+	Eigen::Vector3f t1 = n.cross(ref);
+	if (t1.norm() < 1e-6f) return false;
+	t1.normalize();
+	Eigen::Vector3f t2 = n.cross(t1).normalized();
+
+	// 尝试在入射角锥内斜视救回（优先较小的偏角与标称距离，兼顾机腹向上抬高）
+	const double tilt1 = std::min(max_incidence_angle_ * 0.55, 35.0);
+	const double tilt2 = std::min(max_incidence_angle_ * 0.88, 70.0);
+	for (double tilt_deg : {tilt1, tilt2})
+	{
+		if (tilt_deg < 5.0 || tilt_deg >= max_incidence_angle_) continue;
+		const float ct = static_cast<float>(std::cos(tilt_deg * deg2rad));
+		const float st = static_cast<float>(std::sin(tilt_deg * deg2rad));
+		for (float f : {1.0f, 0.72f, 0.50f})
+		{
+			const float dist = dnom * f;
+			if (dist > dmax || dist < margin) continue;
+			for (int k = 0; k < 8; ++k)
+			{
+				const float phi = static_cast<float>(k * (2.0 * M_PI / 8.0));
+				const Eigen::Vector3f dir = (n * ct + (t1 * std::cos(phi) + t2 * std::sin(phi)) * st).normalized();
+				const Eigen::Vector3f c = p + dir * dist;
+				if (c.z() < min_height_ || c.z() > max_height_) continue;
+				if (esdf_.signedDistance(c) < margin) continue;
+				const Eigen::Vector3f u = (p - c).normalized();
+				if (-n.dot(u) < cos_inc) continue;
+				if (is_occluded(c, p)) continue;
+				c_out = c;
+				axis_out = u;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 bool InspectionPlanner::create_vps_for_all_voxels()
 {
 	RCLCPP_INFO(this->get_logger(), "**Creating all vps (voxel-based)**");
@@ -1003,14 +1218,284 @@ bool InspectionPlanner::create_vps_for_all_voxels()
 	return true;
 }
 
-void InspectionPlanner::determine_visibility_voxels(bool save_voxel_to_vp_map)
+bool InspectionPlanner::create_vps_sv_pool(int &n_sv_out, int &n_raw_vps_out)
 {
-	RCLCPP_INFO(this->get_logger(), "Calculating visibility for vps (voxel-based)");
-	const auto start_time = this->now();
+	RCLCPP_INFO(this->get_logger(), "**Creating adaptive SV candidate pool (sv_gapfill)**");
+	vp_positions.clear();
+	vp_orientation_vec.clear();
+	mesh_surface_normals.clear();
 
-	mesh_to_vp_map.assign(target_count_, {});
-	vp_to_mesh_map.assign(vp_positions.size(), {});
+	const int S = voxel_surface_.size();
+	mesh_surface_normals.reserve(S);
+	if (S == 0)
+	{
+		n_sv_out = 0;
+		n_raw_vps_out = 0;
+		return true;
+	}
 
+	const double deg2rad = M_PI / 180.0;
+	const double footprint_w = 2.0 * distance_from_surface_ * std::tan(camera_half_fov_ * deg2rad);
+	const double r_sv = (sv_radius_m_ > 0.0)
+		? sv_radius_m_
+		: std::clamp(sv_radius_scale_ * footprint_w, 0.30, 2.00);
+	const double max_ang = (sv_max_angle_deg_ > 0.0)
+		? sv_max_angle_deg_
+		: std::clamp(std::min(max_incidence_angle_, 45.0), 20.0, 45.0);
+	const float cos_max = static_cast<float>(std::cos(max_ang * deg2rad));
+	const double r_max_sq = (r_sv * 1.75) * (r_sv * 1.75);
+	const double inv_r2 = 1.0 / std::max(r_sv * r_sv, 1e-12);
+
+	Eigen::Vector3f pmin = voxel_surface_.position(0);
+	std::vector<Eigen::Vector3f> pos(S), nrm(S);
+	for (int s = 0; s < S; ++s)
+	{
+		pos[s] = voxel_surface_.position(s);
+		nrm[s] = voxel_surface_.normal(s);
+		mesh_surface_normals.push_back(nrm[s]);
+		pmin = pmin.cwiseMin(pos[s]);
+	}
+
+	// 1) 构建 26-邻域体素邻接图（利用 ESDF 网格整数索引哈希）
+	const float pitch = esdf_.pitch();
+	const Eigen::Vector3f orig = esdf_.origin();
+	auto voxKey = [](int64_t ix, int64_t iy, int64_t iz) -> int64_t {
+		return ((ix & 0x1FFFFFLL) << 42) | ((iy & 0x1FFFFFLL) << 21) | (iz & 0x1FFFFFLL);
+	};
+	std::vector<int64_t> ix(S), iy(S), iz(S);
+	std::unordered_map<int64_t, int> key_to_id;
+	key_to_id.reserve(S * 2);
+	for (int s = 0; s < S; ++s)
+	{
+		ix[s] = static_cast<int64_t>(std::llround((pos[s].x() - orig.x()) / pitch));
+		iy[s] = static_cast<int64_t>(std::llround((pos[s].y() - orig.y()) / pitch));
+		iz[s] = static_cast<int64_t>(std::llround((pos[s].z() - orig.z()) / pitch));
+		key_to_id[voxKey(ix[s], iy[s], iz[s])] = s;
+	}
+	std::vector<std::vector<int>> adj(S);
+	for (int s = 0; s < S; ++s)
+	{
+		for (int dz = -1; dz <= 1; ++dz)
+		for (int dy = -1; dy <= 1; ++dy)
+		for (int dx = -1; dx <= 1; ++dx)
+		{
+			if (dx == 0 && dy == 0 && dz == 0) continue;
+			auto it = key_to_id.find(voxKey(ix[s] + dx, iy[s] + dy, iz[s] + dz));
+			if (it != key_to_id.end())
+			{
+				adj[s].push_back(it->second);
+			}
+		}
+	}
+
+	// 2) 规则种子格选种（按有符号法向分桶，防止薄翼上下表面共享种子）
+	std::unordered_map<int64_t, std::vector<int>> cells;
+	cells.reserve(S / 8 + 64);
+	for (int s = 0; s < S; ++s)
+	{
+		int64_t cx = static_cast<int64_t>(std::floor((pos[s].x() - pmin.x()) / r_sv));
+		int64_t cy = static_cast<int64_t>(std::floor((pos[s].y() - pmin.y()) / r_sv));
+		int64_t cz = static_cast<int64_t>(std::floor((pos[s].z() - pmin.z()) / r_sv));
+		cells[voxKey(cx, cy, cz)].push_back(s);
+	}
+	std::vector<int> seeds;
+	for (const auto &kv : cells)
+	{
+		const auto &members = kv.second;
+		std::vector<uint8_t> used(members.size(), 0);
+		while (true)
+		{
+			Eigen::Vector3f c_sum = Eigen::Vector3f::Zero();
+			int rem_cnt = 0;
+			for (size_t k = 0; k < members.size(); ++k)
+			{
+				if (!used[k])
+				{
+					c_sum += pos[members[k]];
+					rem_cnt++;
+				}
+			}
+			if (rem_cnt == 0) break;
+			const Eigen::Vector3f c = c_sum / static_cast<float>(rem_cnt);
+			int best_s = -1;
+			float best_d2 = std::numeric_limits<float>::infinity();
+			for (size_t k = 0; k < members.size(); ++k)
+			{
+				if (used[k]) continue;
+				const float d2 = (pos[members[k]] - c).squaredNorm();
+				if (d2 < best_d2)
+				{
+					best_d2 = d2;
+					best_s = members[k];
+				}
+			}
+			seeds.push_back(best_s);
+			const Eigen::Vector3f sn = nrm[best_s];
+			for (size_t k = 0; k < members.size(); ++k)
+			{
+				if (!used[k] && nrm[members[k]].dot(sn) >= cos_max)
+				{
+					used[k] = 1;
+				}
+			}
+		}
+	}
+
+	// 3) VCCS 多源同时区域生长（有符号法向距离 1 - n·n_s）
+	std::vector<int> labels(S, -1);
+	std::vector<double> best_dist(S, std::numeric_limits<double>::infinity());
+	using PQItem = std::pair<double, std::pair<int, int>>; // (dist, (label, vox))
+	std::priority_queue<PQItem, std::vector<PQItem>, std::greater<PQItem>> pq;
+	for (int lbl = 0; lbl < static_cast<int>(seeds.size()); ++lbl)
+	{
+		const int s = seeds[lbl];
+		labels[s] = lbl;
+		best_dist[s] = 0.0;
+		pq.push({0.0, {lbl, s}});
+	}
+	while (!pq.empty())
+	{
+		const auto top = pq.top();
+		pq.pop();
+		const double d_cur = top.first;
+		const int lbl = top.second.first;
+		const int u = top.second.second;
+		if (d_cur > best_dist[u] + 1e-12 || labels[u] != lbl) continue;
+		const Eigen::Vector3f sp = pos[seeds[lbl]];
+		const Eigen::Vector3f sn = nrm[seeds[lbl]];
+		for (int v : adj[u])
+		{
+			const double sp_d2 = (pos[v] - sp).squaredNorm();
+			if (sp_d2 > r_max_sq) continue;
+			const float dot = nrm[v].dot(sn);
+			if (dot < cos_max) continue;
+			const double d_val = std::sqrt(sv_alpha_ * sp_d2 * inv_r2 + sv_gamma_ * std::max(0.0, 1.0 - static_cast<double>(dot)));
+			if (d_val < best_dist[v])
+			{
+				best_dist[v] = d_val;
+				labels[v] = lbl;
+				pq.push({d_val, {lbl, v}});
+			}
+		}
+	}
+
+	int n_lbl = static_cast<int>(seeds.size());
+	for (int s = 0; s < S; ++s)
+	{
+		if (labels[s] >= 0) continue;
+		int best_l = -1;
+		float best_dot = 0.2f;
+		for (int v : adj[s])
+		{
+			const int lv = labels[v];
+			if (lv >= 0 && lv < static_cast<int>(seeds.size()))
+			{
+				const float dot = nrm[s].dot(nrm[seeds[lv]]);
+				if (dot > best_dot)
+				{
+					best_dot = dot;
+					best_l = lv;
+				}
+			}
+		}
+		labels[s] = (best_l >= 0) ? best_l : n_lbl++;
+	}
+
+	// 4) 对每个 SV 取离质心最近的表面 medoid 体素 + 均值法向，复用三级 make_viewpoint_pose
+	std::vector<std::vector<int>> members(n_lbl);
+	for (int s = 0; s < S; ++s)
+	{
+		members[labels[s]].push_back(s);
+	}
+
+	int n_sv = 0, n_raw = 0, n_unreach = 0;
+	int kind_cnt[3] = {0, 0, 0};
+	const float dedup_cell = static_cast<float>(std::max(0.10, sv_dedup_pos_m_));
+	const float dedup_pos2 = static_cast<float>(sv_dedup_pos_m_ * sv_dedup_pos_m_);
+	const float dedup_cos = static_cast<float>(std::cos(sv_dedup_ang_deg_ * deg2rad));
+	auto dKey = [&](const Eigen::Vector3f &p) -> int64_t {
+		return voxKey(
+			static_cast<int64_t>(std::floor(p.x() / dedup_cell)),
+			static_cast<int64_t>(std::floor(p.y() / dedup_cell)),
+			static_cast<int64_t>(std::floor(p.z() / dedup_cell)));
+	};
+	std::unordered_map<int64_t, std::vector<int>> vp_grid;
+	vp_grid.reserve(n_lbl * 2 + 64);
+
+	for (const auto &mem : members)
+	{
+		if (mem.empty()) continue;
+		n_sv++;
+		Eigen::Vector3f c_sum = Eigen::Vector3f::Zero();
+		Eigen::Vector3f n_sum = Eigen::Vector3f::Zero();
+		for (int s : mem)
+		{
+			c_sum += pos[s];
+			n_sum += nrm[s];
+		}
+		const Eigen::Vector3f c_mean = c_sum / static_cast<float>(mem.size());
+		Eigen::Vector3f n_mean = n_sum.norm() > 1e-6f ? n_sum.normalized() : nrm[mem[0]];
+		int medoid = mem[0];
+		float best_d2 = std::numeric_limits<float>::infinity();
+		for (int s : mem)
+		{
+			const float d2 = (pos[s] - c_mean).squaredNorm();
+			if (d2 < best_d2)
+			{
+				best_d2 = d2;
+				medoid = s;
+			}
+		}
+
+		Eigen::Vector3f c_vp, axis;
+		int kind = -1;
+		if (!make_viewpoint_pose(pos[medoid], n_mean, c_vp, axis, kind))
+		{
+			n_unreach++;
+			continue;
+		}
+		n_raw++;
+		const int64_t cx = static_cast<int64_t>(std::floor(c_vp.x() / dedup_cell));
+		const int64_t cy = static_cast<int64_t>(std::floor(c_vp.y() / dedup_cell));
+		const int64_t cz = static_cast<int64_t>(std::floor(c_vp.z() / dedup_cell));
+		bool dup = false;
+		for (int dz = -1; dz <= 1 && !dup; ++dz)
+		for (int dy = -1; dy <= 1 && !dup; ++dy)
+		for (int dx = -1; dx <= 1 && !dup; ++dx)
+		{
+			auto it = vp_grid.find(voxKey(cx + dx, cy + dy, cz + dz));
+			if (it == vp_grid.end()) continue;
+			for (int idx : it->second)
+			{
+				if ((vp_positions[idx] - c_vp).squaredNorm() < dedup_pos2 && vp_orientation_vec[idx].dot(axis) > dedup_cos)
+				{
+					dup = true;
+					break;
+				}
+			}
+		}
+		if (dup) continue;
+		const int vid = static_cast<int>(vp_positions.size());
+		vp_positions.push_back(c_vp);
+		vp_orientation_vec.push_back(axis);
+		vp_grid[dKey(c_vp)].push_back(vid);
+		kind_cnt[kind]++;
+	}
+
+	n_sv_out = n_sv;
+	n_raw_vps_out = n_raw;
+	RCLCPP_INFO_STREAM(this->get_logger(),
+		"[sv_pool] footprint_w=" << footprint_w << "m r_sv=" << r_sv << "m max_ang=" << max_ang
+		<< "deg | " << S << " vox -> " << n_sv << " SV -> raw " << n_raw
+		<< " -> dedup " << vp_positions.size()
+		<< " (base " << kind_cnt[0] << " + radial " << kind_cnt[1] << " + lateral " << kind_cnt[2]
+		<< ", unreach " << n_unreach << ")");
+	return true;
+}
+
+void InspectionPlanner::compute_visibility_range(size_t vp_start, size_t vp_end, bool save_voxel_to_vp_map,
+                                                 long long &tested_out, long long &gated_out, long long &edges_out)
+{
 	const double deg2rad = M_PI / 180.0;
 	const float cos_fov = static_cast<float>(std::cos(camera_half_fov_ * deg2rad));
 	const float cos_inc = static_cast<float>(std::cos(max_incidence_angle_ * deg2rad));
@@ -1020,9 +1505,9 @@ void InspectionPlanner::determine_visibility_voxels(bool save_voxel_to_vp_map)
 
 	std::vector<int> cand;
 	cand.reserve(8192);
-	long long tested = 0, gated = 0;
+	long long tested = 0, gated = 0, edges = 0;
 
-	for (size_t i = 0; i < vp_positions.size(); ++i)
+	for (size_t i = vp_start; i < vp_end; ++i)
 	{
 		const Eigen::Vector3f c = vp_positions[i];
 		const Eigen::Vector3f a = vp_orientation_vec[i];
@@ -1083,14 +1568,26 @@ void InspectionPlanner::determine_visibility_voxels(bool save_voxel_to_vp_map)
 			{
 				mesh_to_vp_map[t].push_back(static_cast<int>(i));
 			}
+			edges++;
 		}
 	}
 
-	long long edges = 0;
-	for (const auto &lst : vp_to_mesh_map)
-	{
-		edges += static_cast<long long>(lst.size());
-	}
+	tested_out = tested;
+	gated_out = gated;
+	edges_out = edges;
+}
+
+void InspectionPlanner::determine_visibility_voxels(bool save_voxel_to_vp_map)
+{
+	RCLCPP_INFO(this->get_logger(), "Calculating visibility for vps (voxel-based)");
+	const auto start_time = this->now();
+
+	mesh_to_vp_map.assign(target_count_, {});
+	vp_to_mesh_map.assign(vp_positions.size(), {});
+
+	long long tested = 0, gated = 0, edges = 0;
+	compute_visibility_range(0, vp_positions.size(), save_voxel_to_vp_map, tested, gated, edges);
+
 	RCLCPP_INFO_STREAM(this->get_logger(), "Time to calc visibility: " << this->now().seconds() - start_time.seconds());
 	RCLCPP_INFO_STREAM(this->get_logger(), "candidates " << tested
 		<< " | passed geometry " << gated
